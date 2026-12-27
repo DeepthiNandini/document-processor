@@ -1,0 +1,281 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: Document processing system
+
+Parameters:
+  AlertEmail:
+    Type: String
+    Description: Email address that receives failure alerts
+
+Globals:
+  Api:
+    Auth:
+      ApiKeyRequired: true
+      UsagePlan:
+        CreateUsagePlan: PER_API
+        Throttle:
+          RateLimit: 5
+          BurstLimit: 10
+        Quota:
+          Limit: 1000
+          Period: DAY
+  Function:
+    Runtime: nodejs24.x
+    Timeout: 10
+    MemorySize: 256
+    Environment:
+      Variables:
+        TABLE_NAME: !Ref DocumentsTable
+    LoggingConfig:
+      LogGroup: !Ref AppLogs
+      LogFormat: JSON
+
+Resources:
+  # ---------- Logs: one place for all functions, kept for 7 days ----------
+  AppLogs:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      RetentionInDays: 7
+
+  # ---------- Database: remembers each document and its status ----------
+  DocumentsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      AttributeDefinitions:
+        - AttributeName: documentId
+          AttributeType: S
+      KeySchema:
+        - AttributeName: documentId
+          KeyType: HASH
+      BillingMode: PROVISIONED
+      ProvisionedThroughput:
+        ReadCapacityUnits: 5
+        WriteCapacityUnits: 5
+
+  # ---------- Queues: hold work until Lambda is ready ----------
+  FailedDocumentsQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      MessageRetentionPeriod: 1209600 # 14 days
+
+  DocumentsQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      VisibilityTimeout: 60 # 6 x the Lambda timeout
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt FailedDocumentsQueue.Arn
+        maxReceiveCount: 3
+
+  # Allows S3 buckets in this account to put messages in the queue
+  DocumentsQueuePolicy:
+    Type: AWS::SQS::QueuePolicy
+    Properties:
+      Queues:
+        - !Ref DocumentsQueue
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: s3.amazonaws.com
+            Action: sqs:SendMessage
+            Resource: !GetAtt DocumentsQueue.Arn
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+
+  # ---------- File storage: CONNECTION 1, S3 -> SQS ----------
+  UploadsBucket:
+    Type: AWS::S3::Bucket
+    DependsOn: DocumentsQueuePolicy
+    Properties:
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      LifecycleConfiguration:
+        Rules:
+          - Id: DeleteTestFiles
+            Status: Enabled
+            ExpirationInDays: 30
+      NotificationConfiguration:
+        QueueConfigurations:
+          - Event: s3:ObjectCreated:*
+            Queue: !GetAtt DocumentsQueue.Arn
+            Filter:
+              S3Key:
+                Rules:
+                  - Name: prefix
+                    Value: uploads/
+
+  # ---------- POST /documents ----------
+  CreateDocumentFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: src/
+      Handler: create-document.handler
+      Environment:
+        Variables:
+          BUCKET_NAME: !Ref UploadsBucket
+      Policies:
+        - DynamoDBReadPolicy:
+            TableName: !Ref DocumentsTable
+        - DynamoDBWritePolicy:
+            TableName: !Ref DocumentsTable
+        - S3WritePolicy:
+            BucketName: !Ref UploadsBucket
+      Events:
+        CreateDocument:
+          Type: Api
+          Properties:
+            Path: /documents
+            Method: post
+    Metadata:
+      BuildMethod: esbuild
+      BuildProperties:
+        Target: es2022
+        Sourcemap: true
+        EntryPoints:
+          - create-document.ts
+
+  # ---------- GET /documents/{id} ----------
+  GetDocumentFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: src/
+      Handler: get-document.handler
+      Policies:
+        - DynamoDBReadPolicy:
+            TableName: !Ref DocumentsTable
+      Events:
+        GetDocument:
+          Type: Api
+          Properties:
+            Path: /documents/{id}
+            Method: get
+    Metadata:
+      BuildMethod: esbuild
+      BuildProperties:
+        Target: es2022
+        Sourcemap: true
+        EntryPoints:
+          - get-document.ts
+
+  # ---------- Background processing: CONNECTION 2, SQS -> Lambda ----------
+  ProcessDocumentFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: src/
+      Handler: process-document.handler
+      Policies:
+        - DynamoDBWritePolicy:
+            TableName: !Ref DocumentsTable
+        - S3ReadPolicy:
+            BucketName: !Ref UploadsBucket
+      Events:
+        DocumentUploaded:
+          Type: SQS
+          Properties:
+            Queue: !GetAtt DocumentsQueue.Arn
+            BatchSize: 5
+            FunctionResponseTypes:
+              - ReportBatchItemFailures
+    Metadata:
+      BuildMethod: esbuild
+      BuildProperties:
+        Target: es2022
+        Sourcemap: true
+        EntryPoints:
+          - process-document.ts
+
+  # ---------- Dead-letter queue -> Lambda: marks the document FAILED ----------
+  MarkFailedFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: src/
+      Handler: mark-failed.handler
+      Policies:
+        - DynamoDBWritePolicy:
+            TableName: !Ref DocumentsTable
+      Events:
+        DocumentFailed:
+          Type: SQS
+          Properties:
+            Queue: !GetAtt FailedDocumentsQueue.Arn
+            BatchSize: 1
+    Metadata:
+      BuildMethod: esbuild
+      BuildProperties:
+        Target: es2022
+        Sourcemap: true
+        EntryPoints:
+          - mark-failed.ts
+
+  # # ---------- POST /documents/{id}/retry ----------
+  # RetryDocumentFunction:
+  #   Type: AWS::Serverless::Function
+  #   Properties:
+  #     CodeUri: src/
+  #     Handler: retry-document.handler
+  #     Environment:
+  #       Variables:
+  #         BUCKET_NAME: !Ref UploadsBucket
+  #         QUEUE_URL: !Ref DocumentsQueue
+  #     Policies:
+  #       - DynamoDBReadPolicy:
+  #           TableName: !Ref DocumentsTable
+  #       - DynamoDBWritePolicy:
+  #           TableName: !Ref DocumentsTable
+  #       - SQSSendMessagePolicy:
+  #           QueueName: !GetAtt DocumentsQueue.QueueName
+  #     Events:
+  #       RetryDocument:
+  #         Type: Api
+  #         Properties:
+  #           Path: /documents/{id}/retry
+  #           Method: post
+  #   Metadata:
+  #     BuildMethod: esbuild
+  #     BuildProperties:
+  #       Target: es2022
+  #       Sourcemap: true
+  #       EntryPoints:
+  #         - retry-document.ts
+
+  # ---------- Email alert: CloudWatch alarm -> SNS -> email ----------
+  AlertTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      Subscription:
+        - Protocol: email
+          Endpoint: !Ref AlertEmail
+
+  # MarkFailedFunction runs only when a document fails, so 1 run = 1 failure
+  DocumentFailedAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: A document failed after 3 attempts. Check the logs for its documentId.
+      Namespace: AWS/Lambda
+      MetricName: Invocations
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref MarkFailedFunction
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref AlertTopic
+
+Outputs:
+  BucketName:
+    Value: !Ref UploadsBucket
+  QueueUrl:
+    Value: !Ref DocumentsQueue
+  LogGroupName:
+    Value: !Ref AppLogs
+  DocumentsApi:
+    Value: !Sub "https://${ServerlessRestApi}.execute-api.${AWS::Region}.amazonaws.com/Prod/documents"
