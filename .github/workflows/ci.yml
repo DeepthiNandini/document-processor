@@ -21,3 +21,38 @@ jobs:
           node-version: 24
       - run: npm ci
       - run: npm test
+
+  deploy:
+    needs: test # runs only if the tests pass
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    concurrency: deploy # one deployment at a time
+    permissions:
+      contents: read
+      id-token: write # lets GitHub prove its identity to AWS
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - run: npm install -g esbuild
+      - uses: aws-actions/setup-sam@v3
+        with:
+          use-installer: true
+      - uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ap-south-1
+      - run: sam build
+      - name: Deploy
+        env:
+          ALERT_EMAIL: ${{ secrets.ALERT_EMAIL }}
+        run: >
+          sam deploy
+          --stack-name document-processor
+          --resolve-s3
+          --s3-prefix document-processor
+          --capabilities CAPABILITY_IAM
+          --no-confirm-changeset
+          --no-fail-on-empty-changeset
+          --parameter-overrides "AlertEmail=$ALERT_EMAIL"

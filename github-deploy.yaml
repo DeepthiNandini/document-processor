@@ -1,0 +1,83 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Lets GitHub Actions deploy document-processor without any stored AWS keys
+
+Parameters:
+  GitHubOwner:
+    Type: String
+    Default: DeepthiNandini
+  GitHubOwnerId:
+    Type: String
+    Description: The numeric id of the GitHub account
+    AllowedPattern: '[0-9]+'
+  GitHubRepo:
+    Type: String
+    Default: document-processor
+
+Resources:
+  # Tells AWS to accept identity tokens issued by GitHub Actions
+  GitHubProvider:
+    Type: AWS::IAM::OIDCProvider
+    Properties:
+      Url: https://token.actions.githubusercontent.com
+      ClientIdList:
+        - sts.amazonaws.com
+
+  DeployRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: github-deploy-role
+      MaxSessionDuration: 3600
+      # Only the main branch of this one repo can use the role
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Federated: !Ref GitHubProvider
+            Action: sts:AssumeRoleWithWebIdentity
+            Condition:
+              StringEquals:
+                token.actions.githubusercontent.com:aud: sts.amazonaws.com
+              StringLike:
+                token.actions.githubusercontent.com:sub: !Sub repo:${GitHubOwner}@${GitHubOwnerId}/${GitHubRepo}@*:ref:refs/heads/main
+      ManagedPolicyArns:
+        # Can manage AWS services, but not users or roles
+        - arn:aws:iam::aws:policy/PowerUserAccess
+      Policies:
+        - PolicyName: ManageLambdaRoles
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              # Only the roles that belong to the document-processor stack
+              - Effect: Allow
+                Action:
+                  - iam:CreateRole
+                  - iam:DeleteRole
+                  - iam:GetRole
+                  - iam:GetRolePolicy
+                  - iam:PutRolePolicy
+                  - iam:DeleteRolePolicy
+                  - iam:ListRolePolicies
+                  - iam:ListAttachedRolePolicies
+                  - iam:UpdateAssumeRolePolicy
+                  - iam:TagRole
+                  - iam:UntagRole
+                Resource: !Sub arn:aws:iam::${AWS::AccountId}:role/document-processor-*
+              - Effect: Allow
+                Action:
+                  - iam:AttachRolePolicy
+                  - iam:DetachRolePolicy
+                Resource: !Sub arn:aws:iam::${AWS::AccountId}:role/document-processor-*
+                Condition:
+                  ArnLike:
+                    iam:PolicyARN: arn:aws:iam::aws:policy/service-role/*
+              - Effect: Allow
+                Action: iam:PassRole
+                Resource: !Sub arn:aws:iam::${AWS::AccountId}:role/document-processor-*
+                Condition:
+                  StringEquals:
+                    iam:PassedToService: lambda.amazonaws.com
+
+Outputs:
+  RoleArn:
+    Value: !GetAtt DeployRole.Arn
