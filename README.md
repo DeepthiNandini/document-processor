@@ -1,127 +1,109 @@
-# document-processor
+# Document Processor
 
-This project contains source code and supporting files for a serverless application that you can deploy with the SAM CLI. It includes the following files and folders.
+A serverless system on AWS that receives order documents, checks them in the background and handles failures automatically. Built with TypeScript, Lambda, SQS, S3 and DynamoDB.
 
-- hello-world - Code for the application's Lambda function written in TypeScript.
-- events - Invocation events that you can use to invoke the function.
-- hello-world/tests - Unit tests for the application code. 
-- template.yaml - A template that defines the application's AWS resources.
+## How it works
 
-The application uses several AWS resources, including Lambda functions and an API Gateway API. These resources are defined in the `template.yaml` file in this project. You can update the template to add AWS resources through the same deployment process that updates your application code.
+```mermaid
+flowchart LR
+    U[User] -->|1. POST /documents| A[API Gateway]
+    A --> C[Create Lambda]
+    C -->|PENDING| D[(DynamoDB)]
+    U -->|2. Upload file with link| S[(S3)]
+    S -->|3. File arrived| Q[SQS queue]
+    Q --> P[Process Lambda]
+    P -->|PROCESSED or ON_HOLD| D
+    Q -->|After 3 failed attempts| F[Dead-letter queue]
+    F --> M[Mark-failed Lambda]
+    M -->|FAILED| D
+    M --> W[CloudWatch alarm]
+    W --> E[SNS email]
+```
 
-If you prefer to use an integrated development environment (IDE) to build and test your application, you can use the AWS Toolkit.  
-The AWS Toolkit is an open source plug-in for popular IDEs that uses the SAM CLI to build and deploy serverless applications on AWS. The AWS Toolkit also adds a simplified step-through debugging experience for Lambda function code. See the following links to get started.
+1. `POST /documents` saves a record as `PENDING` and returns an upload link that works for 5 minutes.
+2. The file goes straight to S3 with that link.
+3. S3 sends a message to SQS, which starts the Process Lambda.
+4. The Lambda checks the file and saves the result.
+5. `GET /documents/{id}` returns the current status.
 
-* [CLion](https://docs.aws.amazon.com/toolkit-for-jetbrains/latest/userguide/welcome.html)
-* [GoLand](https://docs.aws.amazon.com/toolkit-for-jetbrains/latest/userguide/welcome.html)
-* [IntelliJ](https://docs.aws.amazon.com/toolkit-for-jetbrains/latest/userguide/welcome.html)
-* [WebStorm](https://docs.aws.amazon.com/toolkit-for-jetbrains/latest/userguide/welcome.html)
-* [Rider](https://docs.aws.amazon.com/toolkit-for-jetbrains/latest/userguide/welcome.html)
-* [PhpStorm](https://docs.aws.amazon.com/toolkit-for-jetbrains/latest/userguide/welcome.html)
-* [PyCharm](https://docs.aws.amazon.com/toolkit-for-jetbrains/latest/userguide/welcome.html)
-* [RubyMine](https://docs.aws.amazon.com/toolkit-for-jetbrains/latest/userguide/welcome.html)
-* [DataGrip](https://docs.aws.amazon.com/toolkit-for-jetbrains/latest/userguide/welcome.html)
-* [VS Code](https://docs.aws.amazon.com/toolkit-for-vscode/latest/userguide/welcome.html)
-* [Visual Studio](https://docs.aws.amazon.com/toolkit-for-visual-studio/latest/user-guide/welcome.html)
+| Status | Meaning | What to do |
+|---|---|---|
+| `PENDING` | Waiting for the file, or being processed | Wait |
+| `PROCESSED` | The document is complete | Nothing, it can't be changed |
+| `ON_HOLD` | The file has a problem, and `holdReason` says what | Send the corrected file with the same order number |
+| `FAILED` | A technical error happened 3 times | Send the file again with the same order number |
 
-## Deploy the sample application
+## API
 
-The Serverless Application Model Command Line Interface (SAM CLI) is an extension of the AWS CLI that adds functionality for building and testing Lambda applications. It uses Docker to run your functions in an Amazon Linux environment that matches Lambda. It can also emulate your application's build environment and API.
+Both calls need an `x-api-key` header.
 
-To use the SAM CLI, you need the following tools.
+**Create or resend a document**
 
-* SAM CLI - [Install the SAM CLI](https://docs.aws.amazon.com/serverless-application-model/latest/developerguide/serverless-sam-cli-install.html)
-* Node.js - [Install Node.js 24](https://nodejs.org/en/), including the NPM package management tool.
-* Docker - [Install Docker community edition](https://hub.docker.com/search/?type=edition&offering=community)
+```
+POST /documents
+{ "fileName": "order.json", "orderNumber": "PO-1" }
+```
 
-To build and deploy your application for the first time, run the following in your shell:
+```
+201 Created
+{ "documentId": "PO-1", "status": "PENDING", "isNew": true, "uploadUrl": "https://..." }
+```
 
-```bash
+It returns `200` with `"isNew": false` when the order already exists, and `409` when it is already processed.
+
+**Check the status**
+
+```
+GET /documents/PO-1
+```
+
+**Example file to upload**
+
+```json
+{ "orderNumber": "PO-1", "supplier": "ABC", "quantity": 10, "date": "2026-12-27" }
+```
+
+## Test results
+
+`scripts/load-test.mjs` uploads 50 made-up orders at the same time: 30 correct and 20 with different problems. Result on AWS, 27 December 2026:
+
+| Measure | Result |
+|---|---|
+| Correct outcome | 50 of 50 |
+| Average time from upload to result | 1.7 s |
+| Slowest | 3.8 s |
+
+There are also 23 unit tests, which run on every push.
+
+## Design choices
+
+- **A queue instead of processing inside the API.** The user gets a reply straight away, a rush of files waits safely, and failed work is retried without another upload.
+- **Direct upload to S3.** Files don't pass through API Gateway or Lambda, so their request size limits don't apply.
+- **The order number is the database key.** Sending the same order again updates its record instead of creating a duplicate.
+- **Bad data and technical errors are separate.** Bad data goes `ON_HOLD` at once, because retrying won't fix it. Technical errors are retried by SQS.
+- **Conditional writes.** SQS can deliver a message more than once, so a repeated message can never change a finished document.
+- **Least privilege.** Each Lambda can use only the resources it needs.
+- **No stored AWS keys.** GitHub Actions gets temporary access through OIDC.
+
+## Limits
+
+- The API key identifies the calling app, not a person. Real users would need a login, such as Amazon Cognito.
+- The API has no way to list documents, so the caller must know the order number.
+- Only JSON files are supported.
+
+## Run it yourself
+
+You need Node.js 24, the AWS CLI and the SAM CLI.
+
+```
+cd src
+npm install
+npm test
+cd ..
 sam build
 sam deploy --guided
 ```
 
-The first command will build the source of your application. The second command will package and deploy your application to AWS, with a series of prompts:
+Every push to `main` runs the tests and then deploys. `github-deploy.yaml` creates the AWS role that allows this.
 
-* **Stack Name**: The name of the stack to deploy to CloudFormation. This should be unique to your account and region, and a good starting point would be something matching your project name.
-* **AWS Region**: The AWS region you want to deploy your app to.
-* **Confirm changes before deploy**: If set to yes, any change sets will be shown to you before execution for manual review. If set to no, the AWS SAM CLI will automatically deploy application changes.
-* **Allow SAM CLI IAM role creation**: Many AWS SAM templates, including this example, create AWS IAM roles required for the AWS Lambda function(s) included to access AWS services. By default, these are scoped down to minimum required permissions. To deploy an AWS CloudFormation stack which creates or modifies IAM roles, the `CAPABILITY_IAM` value for `capabilities` must be provided. If permission isn't provided through this prompt, to deploy this example you must explicitly pass `--capabilities CAPABILITY_IAM` to the `sam deploy` command.
-* **Save arguments to samconfig.toml**: If set to yes, your choices will be saved to a configuration file inside the project, so that in the future you can just re-run `sam deploy` without parameters to deploy changes to your application.
-
-You can find your API Gateway Endpoint URL in the output values displayed after deployment.
-
-## Use the SAM CLI to build and test locally
-
-Build your application with the `sam build` command.
-
-```bash
-document-processor$ sam build
-```
-
-The SAM CLI installs dependencies defined in `hello-world/package.json`, compiles TypeScript with esbuild, creates a deployment package, and saves it in the `.aws-sam/build` folder.
-
-Test a single function by invoking it directly with a test event. An event is a JSON document that represents the input that the function receives from the event source. Test events are included in the `events` folder in this project.
-
-Run functions locally and invoke them with the `sam local invoke` command.
-
-```bash
-document-processor$ sam local invoke HelloWorldFunction --event events/event.json
-```
-
-The SAM CLI can also emulate your application's API. Use the `sam local start-api` to run the API locally on port 3000.
-
-```bash
-document-processor$ sam local start-api
-document-processor$ curl http://localhost:3000/
-```
-
-The SAM CLI reads the application template to determine the API's routes and the functions that they invoke. The `Events` property on each function's definition includes the route and method for each path.
-
-```yaml
-      Events:
-        HelloWorld:
-          Type: Api
-          Properties:
-            Path: /hello
-            Method: get
-```
-
-## Add a resource to your application
-The application template uses AWS Serverless Application Model (AWS SAM) to define application resources. AWS SAM is an extension of AWS CloudFormation with a simpler syntax for configuring common serverless application resources such as functions, triggers, and APIs. For resources not included in [the SAM specification](https://github.com/awslabs/serverless-application-model/blob/master/versions/2016-10-31.md), you can use standard [AWS CloudFormation](https://docs.aws.amazon.com/AWSCloudFormation/latest/UserGuide/aws-template-resource-type-ref.html) resource types.
-
-## Fetch, tail, and filter Lambda function logs
-
-To simplify troubleshooting, SAM CLI has a command called `sam logs`. `sam logs` lets you fetch logs generated by your deployed Lambda function from the command line. In addition to printing the logs on the terminal, this command has several nifty features to help you quickly find the bug.
-
-`NOTE`: This command works for all AWS Lambda functions; not just the ones you deploy using SAM.
-
-```bash
-document-processor$ sam logs -n HelloWorldFunction --stack-name document-processor --tail
-```
-
-You can find more information and examples about filtering Lambda function logs in the [SAM CLI Documentation](https://docs.aws.amazon.com/serverless-application-model/latest/developerguide/serverless-sam-cli-logging.html).
-
-## Unit tests
-
-Tests are defined in the `hello-world/tests` folder in this project. Use NPM to install the [Jest test framework](https://jestjs.io/) and run unit tests.
-
-```bash
-document-processor$ cd hello-world
-hello-world$ npm install
-hello-world$ npm run test
-```
-
-## Cleanup
-
-To delete the sample application that you created, use the AWS CLI. Assuming you used your project name for the stack name, you can run the following:
-
-```bash
-sam delete --stack-name document-processor
-```
-
-## Resources
-
-See the [AWS SAM developer guide](https://docs.aws.amazon.com/serverless-application-model/latest/developerguide/what-is-sam.html) for an introduction to SAM specification, the SAM CLI, and serverless application concepts.
-
-Next, you can use AWS Serverless Application Repository to deploy ready to use Apps that go beyond hello world samples and learn how authors developed their applications: [AWS Serverless Application Repository main page](https://aws.amazon.com/serverless/serverlessrepo/)
+To remove everything, empty the S3 bucket and run `sam delete`.
